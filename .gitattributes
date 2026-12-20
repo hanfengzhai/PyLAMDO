@@ -1,3 +1,3 @@
-*.m linguist-vendored
-*.mat linguist-vendored
-*.asv linguist-vendored
+porous-material/post-process/* linguist-vendored=true
+*.m linguist-detectable=false
+*.mat linguist-vendored=true

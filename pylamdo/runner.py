@@ -27,8 +27,8 @@ class LiveLammpsBackend:
         return lammps()
 
 
-class ShearExperiment:
-    """Evaluate biofilm retention under shear flow for a cone-patterned surface."""
+class _BaseLammpsExperiment:
+    """Shared LAMMPS deck lookup and atom-count validation."""
 
     def __init__(
         self,
@@ -38,14 +38,27 @@ class ShearExperiment:
         self.sim_dir = Path(sim_dir)
         self.backend_factory = backend_factory if backend_factory is not None else LiveLammpsBackend()
 
-    def _resolve_deck(self, candidates: tuple[str, ...], required: bool = True) -> str | None:
+    def _resolve_required(self, candidates: tuple[str, ...]) -> str:
         for filename in candidates:
             path = self.sim_dir / filename
             if path.is_file():
                 return str(path)
-        if required:
-            raise FileNotFoundError(f"None of {candidates} found in {self.sim_dir}")
-        return None
+        raise FileNotFoundError(f"None of {candidates} found in {self.sim_dir}")
+
+    def _resolve_optional(self, filename: str) -> str | None:
+        path = self.sim_dir / filename
+        return str(path) if path.is_file() else None
+
+    @staticmethod
+    def _neg_bacteria_count(total_atoms: int, substrate_atoms: int) -> float:
+        bacteria_count = total_atoms - substrate_atoms
+        if bacteria_count < 0:
+            raise ValueError(f"Total atoms ({total_atoms}) cannot be less than substrate atoms ({substrate_atoms})")
+        return float(-bacteria_count)
+
+
+class ShearExperiment(_BaseLammpsExperiment):
+    """Evaluate biofilm retention under shear flow for a cone-patterned surface."""
 
     def evaluate(self, R_x: float, R_y: float, h: float, n: float) -> float:
         from pylamdo.geometry import ConeLatticeGeometry
@@ -58,9 +71,7 @@ class ShearExperiment:
             lmp.command(f"variable ry equal {spec.ry:.1f}")
             lmp.command(f"variable hy equal {spec.hy:.1f}")
             lmp.command(f"variable hm equal {spec.hm:.1f}")
-            geo_deck = self._resolve_deck((f"geo_{spec.cone_count}.lammps",))
-            assert geo_deck is not None
-            lmp.file(geo_deck)
+            lmp.file(self._resolve_required((f"geo_{spec.cone_count}.lammps",)))
             substrate_atoms = int(lmp.get_natoms())
         finally:
             lmp.close()
@@ -72,39 +83,19 @@ class ShearExperiment:
             lmp.command(f"variable hy equal {spec.hy:.1f}")
             lmp.command(f"variable hm equal {spec.hm:.1f}")
             lmp.command(f"variable hyplus equal {spec.hyplus:.1f}")
-            comp_deck = self._resolve_deck((f"comp_{spec.cone_count}.lammps",))
-            assert comp_deck is not None
-            lmp.file(comp_deck)
-            flow_deck = self._resolve_deck(("shearflow.lammps",), required=False)
+            lmp.file(self._resolve_required((f"comp_{spec.cone_count}.lammps",)))
+            flow_deck = self._resolve_optional("shearflow.lammps")
             if flow_deck is not None:
                 lmp.file(flow_deck)
             total_atoms = int(lmp.get_natoms())
         finally:
             lmp.close()
 
-        bacteria_count = total_atoms - substrate_atoms
-        return float(-bacteria_count)
+        return self._neg_bacteria_count(total_atoms, substrate_atoms)
 
 
-class VibrationExperiment:
+class VibrationExperiment(_BaseLammpsExperiment):
     """Evaluate biofilm retention under lateral surface vibration with exact float formatting."""
-
-    def __init__(
-        self,
-        sim_dir: str | Path = "antibiofilm-surface/simulations",
-        backend_factory: object | None = None,
-    ) -> None:
-        self.sim_dir = Path(sim_dir)
-        self.backend_factory = backend_factory if backend_factory is not None else LiveLammpsBackend()
-
-    def _resolve_deck(self, candidates: tuple[str, ...], required: bool = True) -> str | None:
-        for filename in candidates:
-            path = self.sim_dir / filename
-            if path.is_file():
-                return str(path)
-        if required:
-            raise FileNotFoundError(f"None of {candidates} found in {self.sim_dir}")
-        return None
 
     def evaluate(self, R_x: float, R_y: float, h: float, n: float, T: float, M: float) -> float:
         from pylamdo.geometry import ConeLatticeGeometry
@@ -125,11 +116,7 @@ class VibrationExperiment:
         try:
             for cmd in var_cmds:
                 lmp.command(cmd)
-            geo_deck = self._resolve_deck(
-                (f"geo_vib_{spec.cone_count}.lammps", f"geo_{spec.cone_count}.lammps")
-            )
-            assert geo_deck is not None
-            lmp.file(geo_deck)
+            lmp.file(self._resolve_required((f"geo_vib_{spec.cone_count}.lammps", f"geo_{spec.cone_count}.lammps")))
             substrate_atoms = int(lmp.get_natoms())
         finally:
             lmp.close()
@@ -138,19 +125,40 @@ class VibrationExperiment:
         try:
             for cmd in var_cmds:
                 lmp.command(cmd)
-            vib_deck = self._resolve_deck(
-                (f"vibration_{spec.cone_count}_perio.lammps", f"vib_{spec.cone_count}.lammps")
-            )
-            assert vib_deck is not None
-            lmp.file(vib_deck)
+            lmp.file(self._resolve_required((f"vibration_{spec.cone_count}_perio.lammps", f"vib_{spec.cone_count}.lammps")))
             lmp.command(f"variable Tpe equal {spec.period:.6f}")
             lmp.command(f"variable Mag equal {spec.half_amplitude:.8f}")
-            lat_deck = self._resolve_deck(("vibration_lat.lammps",), required=False)
+            lat_deck = self._resolve_optional("vibration_lat.lammps")
             if lat_deck is not None:
                 lmp.file(lat_deck)
             total_atoms = int(lmp.get_natoms())
         finally:
             lmp.close()
 
-        bacteria_count = total_atoms - substrate_atoms
-        return float(-bacteria_count)
+        return self._neg_bacteria_count(total_atoms, substrate_atoms)
+
+
+def biofilm_shear(
+    R_x: float,
+    R_y: float,
+    h: float,
+    n: float,
+    sim_dir: str | Path = "antibiofilm-surface/simulations",
+    backend_factory: object | None = None,
+) -> float:
+    """Backward-compatible wrapper matching antibiofilm-surface/optimizations/shear.py."""
+    return ShearExperiment(sim_dir=sim_dir, backend_factory=backend_factory).evaluate(R_x, R_y, h, n)
+
+
+def biofilm_vib(
+    R_x: float,
+    R_y: float,
+    h: float,
+    n: float,
+    T: float,
+    M: float,
+    sim_dir: str | Path = "antibiofilm-surface/simulations",
+    backend_factory: object | None = None,
+) -> float:
+    """Backward-compatible wrapper matching antibiofilm-surface/optimizations/vibration_lat.py."""
+    return VibrationExperiment(sim_dir=sim_dir, backend_factory=backend_factory).evaluate(R_x, R_y, h, n, T, M)

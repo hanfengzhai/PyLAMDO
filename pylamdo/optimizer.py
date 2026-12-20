@@ -14,7 +14,7 @@ class OptimizationRecord:
 
 
 class BayesianDesignOptimizer:
-    """Gaussian-process Upper Confidence Bound optimizer with zero legacy API dependencies."""
+    """Gaussian-process Upper Confidence Bound optimizer with jitter-safe linear solves."""
 
     def __init__(
         self,
@@ -52,6 +52,17 @@ class BayesianDesignOptimizer:
         sq_dist = cdist(u1, u2, metric="sqeuclidean")
         return np.exp(-0.5 * sq_dist / (self.length_scale ** 2))
 
+    @staticmethod
+    def _stable_solve(base_k: np.ndarray, rhs: np.ndarray, alpha: float) -> np.ndarray:
+        n = base_k.shape[0]
+        eye = np.eye(n)
+        for scale in (1.0, 10.0, 100.0, 1e4):
+            try:
+                return np.linalg.solve(base_k + (alpha * scale) * eye, rhs)
+            except np.linalg.LinAlgError:
+                continue
+        return np.linalg.lstsq(base_k + alpha * eye, rhs, rcond=None)[0]
+
     def _suggest_unit(self, n_candidates: int = 512) -> np.ndarray:
         candidates = self.rng.random((n_candidates, len(self.keys)))
         if len(self.records) < 2:
@@ -65,11 +76,11 @@ class BayesianDesignOptimizer:
         y_std = float(np.std(y_obs))
         y_norm = (y_obs - y_mean) / (y_std if y_std > 1e-12 else 1.0)
 
-        k_mat = self._kernel(u_obs, u_obs) + self.noise_alpha * np.eye(len(u_obs))
+        base_k = self._kernel(u_obs, u_obs)
         k_cross = self._kernel(candidates, u_obs)
-        alpha_vec = np.linalg.solve(k_mat, y_norm)
+        alpha_vec = self._stable_solve(base_k, y_norm, self.noise_alpha)
+        v_mat = self._stable_solve(base_k, k_cross.T, self.noise_alpha)
         mean_pred = k_cross @ alpha_vec
-        v_mat = np.linalg.solve(k_mat, k_cross.T)
         var_pred = np.maximum(1.0 - np.sum(k_cross.T * v_mat, axis=0), 1e-12)
         ucb = mean_pred + self.kappa * np.sqrt(var_pred)
         return candidates[int(np.argmax(ucb))]
@@ -77,15 +88,10 @@ class BayesianDesignOptimizer:
     def maximize(self, init_points: int = 10, n_iter: int = 30) -> OptimizationRecord:
         if init_points < 1 or n_iter < 0:
             raise ValueError("init_points must be >= 1 and n_iter >= 0")
-
         for _ in range(init_points):
-            u_pt = self.rng.random(len(self.keys))
-            self._evaluate_unit(u_pt)
-
+            self._evaluate_unit(self.rng.random(len(self.keys)))
         for _ in range(n_iter):
-            u_next = self._suggest_unit()
-            self._evaluate_unit(u_next)
-
+            self._evaluate_unit(self._suggest_unit())
         return self.best_record()
 
     def _evaluate_unit(self, u_pt: np.ndarray) -> OptimizationRecord:
